@@ -78,6 +78,7 @@ from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
 import isaaclab.sim as sim_utils
 from isaaclab_physx.sim.schemas import PhysxRigidBodyCfg
 
+from dvs_gen.dvs import DVSNoiseCfg
 from dvs_gen.env import DVSEnvCfg
 from dvs_gen.sensors import DVSCamera, parse_margin
 from dvs_gen.io import H264Writer
@@ -212,6 +213,13 @@ def main():
             c = getattr(cfg.scene, f)
             if "rgb_hdr" not in c.data_types:
                 c.data_types = list(c.data_types) + ["rgb_hdr"]
+    # DVSCamera.from_scene builds a DVSNoiseModel for every camera whose cfg has a
+    # `noise` set. LDR intensities span ~[0, 255]; HDR is linear radiance ~[0, 1+].
+    for f in ("cam0",):
+        c = getattr(cfg.scene, f)
+        c.noise = DVSNoiseCfg(
+            intensity_scale=255.0 if getattr(c, "event_source", "ldr") == "ldr" else 1.0
+        )
     env = ManagerBasedRLEnv(cfg=cfg)
 
     # 2. One object bundles the stereo cameras + event processors + recorder.
