@@ -60,8 +60,8 @@ parser.add_argument(
     "--corner_radius",
     type=float,
     default=6.0,
-    help="px; a FAST corner is kept only if it lies within this distance of a "
-    "projected cuboid corner",
+    help="px; a projected cuboid corner counts as detectable / trackable if a FAST "
+    "keypoint / the LK-tracked point lies within this distance of it",
 )
 
 from isaaclab.app import AppLauncher
@@ -161,25 +161,46 @@ class CuboidProjector:
         )
 
     def corners(self, pose, t):
-        """(N, 2) pixel coords of the 4 cuboid corners closest to the camera at +t s
-        (the near face; those in front of the camera only)."""
+        """``(ids, pts)``: corner indices (0-7, stable over time) and (N, 2) sub-pixel
+        pixel coords of the 4 cuboid corners closest to the camera at +t s (the near
+        face; those in front of the camera only)."""
         R = _rot_from_rotvec(pose["omega"] * t) @ pose["R"]
         world = pose["pos"] + self.local @ R.T
         cam = (world - pose["cam_pos"]) @ pose["cam_R"]  # = R_cw @ (p - c)
-        cam = cam[np.argsort(np.linalg.norm(cam, axis=1))[:4]]
-        cam = cam[cam[:, 2] > 1e-6]
-        uvw = cam @ self.K.T
-        return (uvw[:, :2] / uvw[:, 2:3]).astype(np.float32)
+        ids = np.argsort(np.linalg.norm(cam, axis=1))[:4]
+        ids = ids[cam[ids, 2] > 1e-6]
+        uvw = cam[ids] @ self.K.T
+        return ids, (uvw[:, :2] / uvw[:, 2:3]).astype(np.float32)
 
 
-class FeatureTracker:
-    """FAST corners at the projected cuboid corners, tracked with pyramidal LK.
+PATH_LEN = 200  # frames of trail drawn behind each corner
 
-    FAST also fires along the cuboid's edges, so a detection is only accepted if it
-    lies within ``radius`` px of a projected cuboid corner (the strongest one per
-    corner). Every accepted corner gets a persistent ID and its path is kept until
-    the track is lost or drifts further than ``radius`` from every projected corner;
-    corners without a live track are re-detected on later frames.
+
+def advance_paths(paths, ids, pts):
+    """Append this frame's corner positions to ``paths`` (id -> list of (x, y));
+    ids that are no longer visible are dropped."""
+    live = {int(i) for i in ids}
+    for i in [k for k in paths if k not in live]:
+        del paths[i]
+    for i, pt in zip(ids, pts):
+        path = paths.setdefault(int(i), [])
+        path.append((float(pt[0]), float(pt[1])))
+        del path[:-PATH_LEN]
+
+
+class CornerVerifier:
+    """Checks that the projected cuboid corners are detectable and trackable.
+
+    The projected corners are the ground-truth (sub-pixel) feature locations; they
+    are what gets drawn. FAST + pyramidal LK only *verify* them, per corner and frame:
+
+    * detectable: a FAST keypoint lies within ``radius`` px of the projected corner;
+    * trackable: LK started at the corner's projection in the previous frame lands
+      within ``radius`` px of its projection in this frame (and passes a
+      forward-backward round-trip check).
+
+    A corner is ``ok`` if it is detectable and (when it was visible in the previous
+    frame) trackable. ``summary()`` reports the statistics over the whole run.
     """
 
     LK_PARAMS = dict(
@@ -188,64 +209,50 @@ class FeatureTracker:
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
     )
     MAX_FB_ERR = 0.5  # px; max forward-backward LK round-trip error
-    MAX_STEP = 5.0  # px; max plausible motion between consecutive frames
 
     def __init__(self, fast_threshold=20, radius=6.0):
         self.fast = cv2.FastFeatureDetector_create(
-            threshold=fast_threshold, nonmaxSuppression=True
+            threshold=fast_threshold, nonmaxSuppression=False
         )
         self.radius = radius
         self.prev_gray = None
-        self.ids = np.zeros((0,), np.int64)
-        self.pts = np.zeros((0, 2), np.float32)
+        self.prev = {}  # id -> projected (x, y) in the previous frame (inside image)
         self.paths = {}  # id -> list of (x, y)
-        self.next_id = 0
+        # Per processed frame: (ids, pts, ok), so other videos can replay the overlay
+        # (see ``replay_tracks``).
+        self.history = []
+        self.n_seen = self.n_detected = self.n_tested = self.n_tracked = 0
+        self.det_err, self.trk_err = [], []  # px, projected corner vs FAST / LK
 
     @staticmethod
-    def _dists(pts, corners):
-        """(len(pts), len(corners)) pairwise distances."""
-        return np.linalg.norm(pts[:, None, :] - corners[None, :, :], axis=2)
+    def _dists(a, b):
+        """(len(a), len(b)) pairwise distances."""
+        return np.linalg.norm(a[:, None, :] - b[None, :, :], axis=2)
 
-    def _detect(self, gray, corners):
-        """Strongest FAST corner within ``radius`` of each projected corner that has no track."""
-        if not len(corners):
-            return
-        kps = self.fast.detect(gray, None)
-        if not kps:
-            return
-        kp_pts = np.array([kp.pt for kp in kps], np.float32)
-        resp = np.array([kp.response for kp in kps])
-        near = self._dists(kp_pts, corners) <= self.radius  # (kps, corners)
-        tracked = (
-            (self._dists(self.pts, corners) <= self.radius).any(axis=0)
-            if len(self.pts)
-            else np.zeros(len(corners), bool)
-        )
-        new = []
-        for j in range(len(corners)):
-            if tracked[j] or not near[:, j].any():
-                continue
-            best = np.flatnonzero(near[:, j])[np.argmax(resp[near[:, j]])]
-            pt = kp_pts[best]
-            # Corners projecting to nearly the same pixel share one feature.
-            if all(np.linalg.norm(pt - q) > 1e-3 for q in new):
-                new.append(pt)
-        if not new:
-            return
-        new = np.array(new, np.float32)
-        new_ids = np.arange(self.next_id, self.next_id + len(new))
-        self.next_id += len(new)
-        self.ids = np.concatenate([self.ids, new_ids])
-        self.pts = np.concatenate([self.pts, new])
-        for i, pt in zip(new_ids, new):
-            self.paths[int(i)] = [tuple(pt)]
-
-    def update(self, bgr, corners):
-        """Track into ``bgr`` (uint8 HxWx3), add features at ``corners`` (N, 2 projected
-        cuboid corners), return the image with paths drawn."""
+    def update(self, bgr, ids, pts):
+        """Verify the projected corners (``ids`` (N,), ``pts`` (N, 2)) on ``bgr``
+        (uint8 HxWx3) and return the image with the corners drawn."""
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        if self.prev_gray is not None and len(self.pts):
-            p0 = self.pts.reshape(-1, 1, 2)
+        h, w = gray.shape
+        ids = np.asarray(ids, np.int64)
+        pts = np.asarray(pts, np.float32).reshape(-1, 2)
+        inside = (
+            (pts[:, 0] >= 0) & (pts[:, 0] < w) & (pts[:, 1] >= 0) & (pts[:, 1] < h)
+        )
+
+        detected = np.zeros(len(ids), bool)
+        kps = self.fast.detect(gray, None) if len(ids) else None
+        if kps:
+            d = self._dists(pts, np.array([kp.pt for kp in kps], np.float32)).min(1)
+            detected = inside & (d <= self.radius)
+            self.det_err += d[detected].tolist()
+
+        has_prev = np.array([int(i) in self.prev for i in ids], bool)
+        tracked = np.zeros(len(ids), bool)
+        if self.prev_gray is not None and has_prev.any():
+            p0 = np.array(
+                [self.prev[int(i)] for i in ids[has_prev]], np.float32
+            ).reshape(-1, 1, 2)
             nxt, st, _ = cv2.calcOpticalFlowPyrLK(
                 self.prev_gray, gray, p0, None, **self.LK_PARAMS
             )
@@ -254,59 +261,83 @@ class FeatureTracker:
                 gray, self.prev_gray, nxt, None, **self.LK_PARAMS
             )
             fb_err = np.linalg.norm((back - p0).reshape(-1, 2), axis=1)
-            nxt = nxt.reshape(-1, 2)
-            h, w = gray.shape
-            on_corner = (
-                (self._dists(nxt, corners).min(axis=1) <= self.radius)
-                if len(corners)
-                else np.zeros(len(nxt), bool)
-            )
-            ok = (
+            err = np.linalg.norm(nxt.reshape(-1, 2) - pts[has_prev], axis=1)
+            good = (
                 (st.reshape(-1) == 1)
                 & (st_b.reshape(-1) == 1)
                 & (fb_err < self.MAX_FB_ERR)
-                & (np.linalg.norm(nxt - self.pts, axis=1) < self.MAX_STEP)
-                & (nxt[:, 0] >= 0)
-                & (nxt[:, 0] < w)
-                & (nxt[:, 1] >= 0)
-                & (nxt[:, 1] < h)
-                & on_corner
+                & (err <= self.radius)
             )
-            for i in self.ids[~ok]:
-                del self.paths[int(i)]
-            self.ids, self.pts = self.ids[ok], nxt[ok].astype(np.float32)
-            for i, pt in zip(self.ids, self.pts):
-                self.paths[int(i)].append(tuple(pt))
-        self._detect(gray, corners)
-        self.prev_gray = gray
-        return self.draw(bgr)
+            tracked[has_prev] = good
+            self.trk_err += err[good].tolist()
 
-    def draw(self, bgr):
-        out = np.ascontiguousarray(bgr)
-        for i in self.ids:
-            path = self.paths[int(i)]
-            hue = int(i * 47) % 180  # spread neighbouring IDs apart
-            color = tuple(
-                int(c)
-                for c in cv2.cvtColor(np.uint8([[[hue, 255, 255]]]), cv2.COLOR_HSV2BGR)[
-                    0, 0
-                ]
-            )
-            pts = np.round(np.array(path, np.float32)).astype(np.int32)
-            cv2.polylines(out, [pts.reshape(-1, 1, 2)], False, color, 1, cv2.LINE_AA)
-            x, y = pts[-1]
-            cv2.circle(out, (int(x), int(y)), 3, color, -1, cv2.LINE_AA)
-            cv2.putText(
-                out,
-                str(int(i)),
-                (int(x) + 4, int(y) - 4),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.35,
-                color,
-                1,
-                cv2.LINE_AA,
-            )
-        return out
+        ok = inside & detected & (tracked | ~has_prev)
+        self.n_seen += int(inside.sum())
+        self.n_detected += int(detected.sum())
+        self.n_tested += int(has_prev.sum())
+        self.n_tracked += int(tracked.sum())
+
+        self.prev_gray = gray
+        self.prev = {int(i): tuple(p) for i, p in zip(ids[inside], pts[inside])}
+        self.history.append((ids, pts, ok))
+        advance_paths(self.paths, ids, pts)
+        return draw_tracks(bgr, ids, self.paths, ok)
+
+    def replay_tracks(self):
+        """Yield ``(ids, paths, ok)`` per processed frame, as drawn into the RGB video."""
+        paths = {}
+        for ids, pts, ok in self.history:
+            advance_paths(paths, ids, pts)
+            yield ids, paths, ok
+
+    def summary(self):
+        def stat(e):
+            return f"mean {np.mean(e):.2f} px, max {np.max(e):.2f} px" if e else "n/a"
+
+        return (
+            f"corner check over {len(self.history)} frames: "
+            f"detectable {self.n_detected}/{self.n_seen}, "
+            f"trackable {self.n_tracked}/{self.n_tested}\n"
+            f"  FAST offset from projection: {stat(self.det_err)}\n"
+            f"  LK   offset from projection: {stat(self.trk_err)}"
+        )
+
+
+def draw_tracks(bgr, ids, paths, ok):
+    """Draw the projected corners onto a copy of ``bgr``: trail, dot (filled if the
+    corner was verified, ring otherwise) and ID. Sub-pixel positions are kept by
+    drawing with ``cv2``'s fixed-point ``shift``."""
+    S = 4
+    q = lambda v: int(round(float(v) * (1 << S)))
+    out = np.ascontiguousarray(bgr).copy()
+    for i, good in zip(ids, ok):
+        path = np.array(paths[int(i)], np.float64)
+        hue = int(i * 47) % 180  # spread neighbouring IDs apart
+        color = tuple(
+            int(c)
+            for c in cv2.cvtColor(np.uint8([[[hue, 255, 255]]]), cv2.COLOR_HSV2BGR)[
+                0, 0
+            ]
+        )
+        trail = np.round(path * (1 << S)).astype(np.int32)
+        cv2.polylines(
+            out, [trail.reshape(-1, 1, 2)], False, color, 1, cv2.LINE_AA, shift=S
+        )
+        x, y = path[-1]
+        cv2.circle(
+            out, (q(x), q(y)), 3 << S, color, -1 if good else 1, cv2.LINE_AA, shift=S
+        )
+        cv2.putText(
+            out,
+            str(int(i)),
+            (int(round(x)) + 4, int(round(y)) - 4),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+    return out
 
 
 def shape_size(cfg):
@@ -358,13 +389,25 @@ def render_event_video(
     fps=50,
     sample_hz=None,
     win=None,
+    tracker=None,
+    t_start=None,
 ):
     """render events(red = ON, blue = OFF) -> mp4.
+
+    ``tracker`` (a ``CornerVerifier`` that processed the RGB frames) = overlay its
+    projected corners on cam0's pane, frame k matching RGB frame k.
 
     ``sample_hz`` = frame sampling rate in SIM time (default: same as ``fps`` =
     real-time playback); ``fps`` = playback rate of the mp4. Passing the RGB
     video's sampling/playback rates yields an event video frame-for-frame in
     sync with it. ``win`` = accumulation window (default: one sample period).
+
+    ``t_start`` = time of RGB frame 0 (default: one sample period before the first
+    event, since the first frame only initialises the event reference). Video frame
+    k shows the events stamped at frame k, i.e. the change from frame k-1 to k, so
+    it lines up with the pose of RGB frame k. The window ends half a sample period
+    after frame k's time, so float rounding of timestamps can't shift an event into
+    the neighbouring frame.
     """
     sample_hz = fps if sample_hz is None else sample_hz
     win = 1.0 / sample_hz if win is None else win
@@ -383,16 +426,30 @@ def render_event_video(
     tmax = max(d[2].max() for d in data.values())
     print("found events in range: {} - {}".format(tmin, tmax))
     vw = H264Writer(out_path, W * len(data), H, fps)
-    for tc in np.arange(tmin, tmax, 1.0 / sample_hz):
+    tracks = tracker.replay_tracks() if tracker is not None else iter(())
+    t_start = tmin - 1.0 / sample_hz if t_start is None else t_start
+    n_frames = (
+        len(tracker.history)
+        if tracker is not None
+        else int(round((tmax - t_start) * sample_hz)) + 1
+    )
+    half = 0.5 / sample_hz
+    for k in range(n_frames):
+        tk = t_start + k / sample_hz
         panes = []
         for c in data:
             x, y, t, p = data[c]
-            m = (t >= tc) & (t < tc + win)
+            m = (t > tk + half - win) & (t <= tk + half)
             img = np.full((H, W, 3), 255, np.uint8)
             img[y[m][p[m] > 0], x[m][p[m] > 0]] = (255, 0, 0)  # ON  -> red
             img[y[m][p[m] <= 0], x[m][p[m] <= 0]] = (0, 0, 255)  # OFF -> blue
+            img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            if c == "cam0":
+                tr = next(tracks, None)
+                if tr is not None:
+                    img = draw_tracks(img, *tr)
             panes.append(img)
-        vw.write(cv2.cvtColor(np.concatenate(panes, axis=1), cv2.COLOR_RGB2BGR))
+        vw.write(np.concatenate(panes, axis=1))
     vw.release()
 
 
@@ -459,7 +516,7 @@ def main():
     vw_rgb = H264Writer(os.path.join(args.dir, "rgb_stereo.mp4"), W, H, PLAYBACK_HZ)
 
     # Tracker state persists across frame_cb() calls.
-    tracker = FeatureTracker(args.fast_threshold, args.corner_radius)
+    tracker = CornerVerifier(args.fast_threshold, args.corner_radius)
     projector = None  # needs the env reset (camera pose, intrinsics); built below
     pose_prev = None  # object/camera pose at the keyframe starting the current gap
 
@@ -468,7 +525,8 @@ def main():
             dvs.display_u8(frames[c][0]) for c in ("cam0",)
         ]  # tone-maps HDR for display
         bgr = cv2.cvtColor(np.concatenate(panes, axis=1), cv2.COLOR_RGB2BGR)
-        vw_rgb.write(tracker.update(bgr, projector.corners(pose_prev, i * DT_FINE)))
+        ids, pts = projector.corners(pose_prev, i * DT_FINE)
+        vw_rgb.write(tracker.update(bgr, ids, pts))
 
     actions = torch.zeros((env.num_envs, 0), device=env.device)
     env.reset()
@@ -489,6 +547,7 @@ def main():
     projector = CuboidProjector(env.scene["cam0"], shape, shape_size(cfg), margin)
     pose_prev = projector.capture()
     t_prev = float(env.common_step_counter * env.step_dt)
+    t_first = t_prev  # time of RGB frame 0 (the event reference frame)
 
     # 3. Main loop: step -> warp the gap -> emit events (all in warp_and_process).
     for _ in range(args.keyframes):
@@ -523,7 +582,10 @@ def main():
         W=W,
         fps=PLAYBACK_HZ,
         sample_hz=OUT_HZ,
+        tracker=tracker,
+        t_start=t_first,
     )
+    print(tracker.summary(), flush=True)
     print(
         f"[quickstart] done -> {args.dir}\n"
         f"  events : {h5_path}  (groups DVS/cam0)\n"
