@@ -1,16 +1,33 @@
 """
-single_cam.py
-=============
-Render a white square rotating counterclockwise against black. It completes one
-revolution in five simulation seconds. Keyframes at ``render_hz`` are warped
-``--warp``×, converted to DVS events, and written to ``--dir``:
+make_dataset.py
+===============
+Generate a corner-detection dataset from a flat cuboid rotating counterclockwise
+against black (one revolution in five simulation seconds). Keyframes at
+``render_hz`` are warped ``--warp``x and converted to DVS events. The projected
+cuboid corners (ground truth) are time-stamped on the same fine-frame clock as the
+events, so trajectory and events are synchronised.
 
-    env0_ep0.h5        DVS events (groups DVS/cam0; x,y,t,p)
-    rgb_stereo.mp4     synthesised RGB, cam0
-    events.mp4         the DVS events, cam0
+The image is partitioned into 20x20 patches. A *positive* sample is a patch that a
+tracked corner passes through (the corner enters the patch and crosses its central
+10x10 region before leaving it); the *negative* samples belonging to it are patches
+that no corner touched during the same time window. Events are stored in patch
+coordinates (0..19). Everything is written to ``--out``::
 
-The whole DVS pipeline is the four ``dvs.*`` calls below — everything else is just
-stepping the sim and writing videos.
+    /<shape>/                         e.g. "cuboid"; attrs describe the dataset
+        sample_000000/                one positive sample + its negatives
+            positive/   x y t p       events in the patch (x, y in 0..19)
+                trajectory/ t xy      corner path through the patch, patch coords
+            negatives/
+                neg_000/ x y t p      events in a corner-free patch
+                ...
+        sample_000001/ ...
+
+Sampling procedure (see ``SampleBuilder``): whenever a corner enters a patch, that
+patch becomes a tentative positive and 5*K random corner-free patches become
+tentative negatives; all of them record events until the corner leaves the patch
+(or the simulation ends). A tentative positive that never reached the inner 10x10
+region is discarded. Otherwise it is kept together with up to K of the tentative
+negatives that no corner entered in the meantime.
 """
 
 import argparse
@@ -18,7 +35,7 @@ import math
 import os
 
 parser = argparse.ArgumentParser(
-    description="dvs_gen quickstart: sim -> warp -> events -> video"
+    description="dvs_gen: sim -> warp -> events -> patch-based corner dataset (HDF5)"
 )
 parser.add_argument(
     "--render_hz", type=float, default=125, help="keyframe render rate (= sim dt)"
@@ -32,7 +49,12 @@ parser.add_argument(
     default=None,
     help="number of keyframes to simulate (default: five seconds at render_hz)",
 )
-parser.add_argument("--dir", type=str, default="/tmp/dvs_quickstart")
+parser.add_argument(
+    "--out", type=str, default="/tmp/dvs_dataset/dataset.h5", help="output HDF5 file"
+)
+parser.add_argument(
+    "--seed", type=int, default=0, help="seed for the random choice of negative patches"
+)
 parser.add_argument(
     "--margin",
     type=int,
@@ -47,21 +69,7 @@ parser.add_argument(
     choices=["ldr", "hdr"],
     help="OVERRIDE the config's camera event_source. Default: follow the config "
     "(set DVSCameraCfg.event_source='hdr' to run the whole pipeline on the "
-    "linear HDR buffer; RGB video tone-mapped for display).",
-)
-
-parser.add_argument(
-    "--fast_threshold",
-    type=int,
-    default=20,
-    help="FAST corner intensity threshold",
-)
-parser.add_argument(
-    "--corner_radius",
-    type=float,
-    default=6.0,
-    help="px; a projected cuboid corner counts as detectable / trackable if a FAST "
-    "keypoint / the LK-tracked point lies within this distance of it",
+    "linear HDR buffer).",
 )
 
 from isaaclab.app import AppLauncher
@@ -84,7 +92,6 @@ if not getattr(args, "headless", False) and not getattr(args, "visualizer", None
 app_launcher = AppLauncher(args, enable_cameras=True)
 simulation_app = app_launcher.app
 
-import cv2
 import h5py
 import numpy as np
 from isaaclab.envs import ManagerBasedRLEnv
@@ -95,14 +102,18 @@ from isaaclab_physx.sim.schemas import PhysxRigidBodyCfg
 from dvs_gen.dvs import DVSNoiseCfg
 from dvs_gen.env import DVSEnvCfg
 from dvs_gen.sensors import DVSCamera, parse_margin
-from dvs_gen.io import H264Writer
 
 K = args.warp  # warp multiplier
 DT_KEY = 1.0 / args.render_hz
 DT_FINE = DT_KEY / K
-OUT_HZ = args.render_hz * K  # effective event rate (for video fps)
-PLAYBACK_HZ = max(1, int(round(OUT_HZ / 20)))
+OUT_HZ = args.render_hz * K  # effective event rate
 ROTATION_PERIOD_S = 5.0
+
+SHAPE_NAME = "cuboid"  # top-level HDF5 group; one per object shape
+PATCH_SIZE = 20  # px; the image is partitioned into PATCH_SIZE x PATCH_SIZE patches
+INNER_SIZE = 10  # px; central region a corner must cross for a positive sample
+K_NEGATIVES = 10  # negatives kept per positive
+N_CANDIDATES = 5 * K_NEGATIVES  # tentative negatives recorded per tentative positive
 
 
 def _rot_from_quat(q):
@@ -173,171 +184,263 @@ class CuboidProjector:
         return ids, (uvw[:, :2] / uvw[:, 2:3]).astype(np.float32)
 
 
-PATH_LEN = 200  # frames of trail drawn behind each corner
+def path_hits_box(pts, lo, hi):
+    """True if the polyline through ``pts`` (M, 2) touches the box ``[lo, hi]^2``.
+
+    Points are checked directly and each segment with the slab method, so a corner
+    stepping across the box between two frames still counts."""
+    pts = np.asarray(pts, np.float64).reshape(-1, 2)
+    if ((pts >= lo) & (pts <= hi)).all(axis=1).any():
+        return True
+    if len(pts) < 2:
+        return False
+    a, d = pts[:-1], pts[1:] - pts[:-1]
+    t_in, t_out = np.zeros(len(a)), np.ones(len(a))
+    ok = np.ones(len(a), bool)
+    for ax in range(2):
+        par = d[:, ax] == 0  # parallel to this slab: inside it or never
+        ok &= ~par | ((a[:, ax] >= lo) & (a[:, ax] <= hi))
+        step = np.where(par, 1.0, d[:, ax])
+        t1, t2 = (lo - a[:, ax]) / step, (hi - a[:, ax]) / step
+        t_in = np.where(par, t_in, np.maximum(t_in, np.minimum(t1, t2)))
+        t_out = np.where(par, t_out, np.minimum(t_out, np.maximum(t1, t2)))
+    return bool((ok & (t_in <= t_out)).any())
 
 
-def advance_paths(paths, ids, pts):
-    """Append this frame's corner positions to ``paths`` (id -> list of (x, y));
-    ids that are no longer visible are dropped."""
-    live = {int(i) for i in ids}
-    for i in [k for k in paths if k not in live]:
-        del paths[i]
-    for i, pt in zip(ids, pts):
-        path = paths.setdefault(int(i), [])
-        path.append((float(pt[0]), float(pt[1])))
-        del path[:-PATH_LEN]
+def _stack_events(chunks):
+    """``[(t, x, y, p), ...]`` per-frame chunks -> dict of flat arrays."""
+    if not chunks:
+        chunks = [
+            (0.0, np.zeros(0, np.uint8), np.zeros(0, np.uint8), np.zeros(0, np.int8))
+        ]
+    return dict(
+        x=np.concatenate([c[1] for c in chunks]).astype(np.uint8),
+        y=np.concatenate([c[2] for c in chunks]).astype(np.uint8),
+        t=np.concatenate([np.full(len(c[1]), c[0]) for c in chunks]).astype(np.float64),
+        p=np.concatenate([c[3] for c in chunks]).astype(np.int8),
+    )
 
 
-class CornerVerifier:
-    """Checks that the projected cuboid corners are detectable and trackable.
+class _Tentative:
+    """One tentative positive sample plus its tentative negatives."""
 
-    The projected corners are the ground-truth (sub-pixel) feature locations; they
-    are what gets drawn. FAST + pyramidal LK only *verify* them, per corner and frame:
+    def __init__(self, corner_id, patch, t_start, negatives):
+        self.corner_id = corner_id
+        self.patch = patch  # (col, row) of the positive patch
+        self.t_start = self.t_end = t_start
+        self.traj_t = []  # time of each trajectory point
+        self.traj_xy = []  # corner position relative to the patch origin
+        self.pos_ev = []  # per-frame (t, x, y, p) chunks, patch coordinates
+        # candidate negatives that no corner has entered yet: patch -> chunks
+        self.neg_ev = {q: [] for q in negatives}
 
-    * detectable: a FAST keypoint lies within ``radius`` px of the projected corner;
-    * trackable: LK started at the corner's projection in the previous frame lands
-      within ``radius`` px of its projection in this frame (and passes a
-      forward-backward round-trip check).
 
-    A corner is ``ok`` if it is detectable and (when it was visible in the previous
-    frame) trackable. ``summary()`` reports the statistics over the whole run.
+class SampleBuilder:
+    """Turns a stream of fine frames (corner positions + events) into samples.
+
+    Call :meth:`update` once per fine frame, in time order, then :meth:`finish`.
+    A sample covers the frames from the one where the corner enters the patch to
+    the last one where it is still inside, so events and trajectory share exactly
+    the same time stamps. Corners already inside a patch on the very first frame
+    did not *enter* it and start no sample.
+
+    Corner positions are tested per frame (not interpolated between frames), which
+    assumes a corner moves far less than a patch per fine frame.
     """
 
-    LK_PARAMS = dict(
-        winSize=(21, 21),
-        maxLevel=3,
-        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
-    )
-    MAX_FB_ERR = 0.5  # px; max forward-backward LK round-trip error
-
-    def __init__(self, fast_threshold=20, radius=6.0):
-        self.fast = cv2.FastFeatureDetector_create(
-            threshold=fast_threshold, nonmaxSuppression=False
-        )
-        self.radius = radius
-        self.prev_gray = None
-        self.prev = {}  # id -> projected (x, y) in the previous frame (inside image)
-        self.paths = {}  # id -> list of (x, y)
-        # Per processed frame: (ids, pts, ok), so other videos can replay the overlay
-        # (see ``replay_tracks``).
-        self.history = []
-        self.n_seen = self.n_detected = self.n_tested = self.n_tracked = 0
-        self.det_err, self.trk_err = [], []  # px, projected corner vs FAST / LK
-
-    @staticmethod
-    def _dists(a, b):
-        """(len(a), len(b)) pairwise distances."""
-        return np.linalg.norm(a[:, None, :] - b[None, :, :], axis=2)
-
-    def update(self, bgr, ids, pts):
-        """Verify the projected corners (``ids`` (N,), ``pts`` (N, 2)) on ``bgr``
-        (uint8 HxWx3) and return the image with the corners drawn."""
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        h, w = gray.shape
-        ids = np.asarray(ids, np.int64)
-        pts = np.asarray(pts, np.float32).reshape(-1, 2)
-        inside = (
-            (pts[:, 0] >= 0) & (pts[:, 0] < w) & (pts[:, 1] >= 0) & (pts[:, 1] < h)
+    def __init__(self, width, height, writer, rng):
+        self.nx, self.ny = width // PATCH_SIZE, height // PATCH_SIZE
+        self.writer, self.rng = writer, rng
+        self.lo = 0.5 * (PATCH_SIZE - INNER_SIZE)
+        self.hi = self.lo + INNER_SIZE
+        self.active = {}  # corner id -> _Tentative (a corner is in one patch at a time)
+        self.prev_patch = {}  # corner id -> patch at the previous frame
+        self.first = True
+        self.stats = dict(
+            tentative=0, positive=0, discarded=0, negatives=0, negatives_dirty=0
         )
 
-        detected = np.zeros(len(ids), bool)
-        kps = self.fast.detect(gray, None) if len(ids) else None
-        if kps:
-            d = self._dists(pts, np.array([kp.pt for kp in kps], np.float32)).min(1)
-            detected = inside & (d <= self.radius)
-            self.det_err += d[detected].tolist()
+    def _patch_of(self, pt):
+        i = int(math.floor(pt[0] / PATCH_SIZE))
+        j = int(math.floor(pt[1] / PATCH_SIZE))
+        return (i, j) if 0 <= i < self.nx and 0 <= j < self.ny else None
 
-        has_prev = np.array([int(i) in self.prev for i in ids], bool)
-        tracked = np.zeros(len(ids), bool)
-        if self.prev_gray is not None and has_prev.any():
-            p0 = np.array(
-                [self.prev[int(i)] for i in ids[has_prev]], np.float32
-            ).reshape(-1, 1, 2)
-            nxt, st, _ = cv2.calcOpticalFlowPyrLK(
-                self.prev_gray, gray, p0, None, **self.LK_PARAMS
+    def _split(self, ev):
+        """Events ``(3, N)`` = x, y, p -> {patch: (x, y, p)} with x, y patch-relative."""
+        x, y, p = ev
+        gx, gy = x // PATCH_SIZE, y // PATCH_SIZE
+        keep = (gx < self.nx) & (gy < self.ny)  # drop the ragged image border
+        x, y, p, gx, gy = x[keep], y[keep], p[keep], gx[keep], gy[keep]
+        if not x.size:
+            return {}
+        pid = gy * self.nx + gx
+        order = np.argsort(pid, kind="stable")
+        uniq, first = np.unique(pid[order], return_index=True)
+        bounds = np.append(first, pid.size)
+        out = {}
+        for u, a, b in zip(uniq, bounds[:-1], bounds[1:]):
+            k = order[a:b]
+            out[(int(u % self.nx), int(u // self.nx))] = (
+                (x[k] % PATCH_SIZE).astype(np.uint8),
+                (y[k] % PATCH_SIZE).astype(np.uint8),
+                p[k].astype(np.int8),
             )
-            # Forward-backward check: a good track returns to where it started.
-            back, st_b, _ = cv2.calcOpticalFlowPyrLK(
-                gray, self.prev_gray, nxt, None, **self.LK_PARAMS
+        return out
+
+    def _candidates(self, occupied):
+        """Up to N_CANDIDATES unique random patches that contain no corner."""
+        free = [
+            (i, j)
+            for j in range(self.ny)
+            for i in range(self.nx)
+            if (i, j) not in occupied
+        ]
+        n = min(N_CANDIDATES, len(free))
+        return [free[k] for k in self.rng.choice(len(free), size=n, replace=False)]
+
+    def update(self, t, ids, pts, ev):
+        """Process the fine frame at time ``t``.
+
+        ``ids``/``pts``: ids and (N, 2) pixel positions of the visible corners at
+        ``t``. ``ev``: the events stamped ``t`` as an int array ``(3, N)`` of
+        x, y, polarity (pixel coordinates), or None.
+        """
+        cur = {}  # corner id -> (patch, position)
+        for i, pt in zip(ids, pts):
+            patch = self._patch_of(pt)
+            if patch is not None:
+                cur[int(i)] = (patch, pt)
+        occupied = {patch for patch, _ in cur.values()}
+
+        # A corner that left its patch ends its sample (this frame not included).
+        for cid in list(self.active):
+            if cid not in cur or cur[cid][0] != self.active[cid].patch:
+                self._finish_one(self.active.pop(cid))
+
+        # A corner that entered a patch starts a tentative positive + negatives.
+        if not self.first:
+            for cid, (patch, _) in cur.items():
+                if cid not in self.active and self.prev_patch.get(cid) != patch:
+                    self.active[cid] = _Tentative(
+                        cid, patch, t, self._candidates(occupied)
+                    )
+
+        if self.active:
+            by_patch = self._split(ev) if ev is not None else {}
+            for s in self.active.values():
+                patch, pt = cur[s.corner_id]
+                origin = np.array(patch, np.float64) * PATCH_SIZE
+                s.t_end = t
+                s.traj_t.append(t)
+                s.traj_xy.append(np.asarray(pt, np.float64) - origin)
+                if patch in by_patch:
+                    s.pos_ev.append((t, *by_patch[patch]))
+                for q in list(s.neg_ev):
+                    if q in occupied:  # a corner entered it: not a negative
+                        del s.neg_ev[q]
+                        self.stats["negatives_dirty"] += 1
+                    elif q in by_patch:
+                        s.neg_ev[q].append((t, *by_patch[q]))
+
+        self.prev_patch = {cid: patch for cid, (patch, _) in cur.items()}
+        self.first = False
+
+    def finish(self):
+        """The simulation ended: close all samples still being recorded."""
+        for cid in list(self.active):
+            self._finish_one(self.active.pop(cid))
+
+    def _finish_one(self, s):
+        self.stats["tentative"] += 1
+        traj_xy = np.asarray(s.traj_xy, np.float32)
+        if not path_hits_box(traj_xy, self.lo, self.hi):
+            self.stats["discarded"] += 1
+            return
+        clean = list(s.neg_ev)
+        chosen = [clean[k] for k in self.rng.permutation(len(clean))[:K_NEGATIVES]]
+        self.stats["positive"] += 1
+        self.stats["negatives"] += len(chosen)
+        self.writer.add(
+            dict(
+                corner_id=s.corner_id,
+                patch=s.patch,
+                t_start=s.t_start,
+                t_end=s.t_end,
+                traj_t=np.asarray(s.traj_t, np.float64),
+                traj_xy=traj_xy,
+                positive=_stack_events(s.pos_ev),
+                negatives=[(q, _stack_events(s.neg_ev[q])) for q in chosen],
             )
-            fb_err = np.linalg.norm((back - p0).reshape(-1, 2), axis=1)
-            err = np.linalg.norm(nxt.reshape(-1, 2) - pts[has_prev], axis=1)
-            good = (
-                (st.reshape(-1) == 1)
-                & (st_b.reshape(-1) == 1)
-                & (fb_err < self.MAX_FB_ERR)
-                & (err <= self.radius)
-            )
-            tracked[has_prev] = good
-            self.trk_err += err[good].tolist()
-
-        ok = inside & detected & (tracked | ~has_prev)
-        self.n_seen += int(inside.sum())
-        self.n_detected += int(detected.sum())
-        self.n_tested += int(has_prev.sum())
-        self.n_tracked += int(tracked.sum())
-
-        self.prev_gray = gray
-        self.prev = {int(i): tuple(p) for i, p in zip(ids[inside], pts[inside])}
-        self.history.append((ids, pts, ok))
-        advance_paths(self.paths, ids, pts)
-        return draw_tracks(bgr, ids, self.paths, ok)
-
-    def replay_tracks(self):
-        """Yield ``(ids, paths, ok)`` per processed frame, as drawn into the RGB video."""
-        paths = {}
-        for ids, pts, ok in self.history:
-            advance_paths(paths, ids, pts)
-            yield ids, paths, ok
+        )
 
     def summary(self):
-        def stat(e):
-            return f"mean {np.mean(e):.2f} px, max {np.max(e):.2f} px" if e else "n/a"
-
+        s = self.stats
         return (
-            f"corner check over {len(self.history)} frames: "
-            f"detectable {self.n_detected}/{self.n_seen}, "
-            f"trackable {self.n_tracked}/{self.n_tested}\n"
-            f"  FAST offset from projection: {stat(self.det_err)}\n"
-            f"  LK   offset from projection: {stat(self.trk_err)}"
+            f"tentative positives {s['tentative']}: kept {s['positive']}, "
+            f"discarded {s['discarded']}; negatives kept {s['negatives']} "
+            f"(dropped {s['negatives_dirty']} candidates a corner entered)"
         )
 
 
-def draw_tracks(bgr, ids, paths, ok):
-    """Draw the projected corners onto a copy of ``bgr``: trail, dot (filled if the
-    corner was verified, ring otherwise) and ID. Sub-pixel positions are kept by
-    drawing with ``cv2``'s fixed-point ``shift``."""
-    S = 4
-    q = lambda v: int(round(float(v) * (1 << S)))
-    out = np.ascontiguousarray(bgr).copy()
-    for i, good in zip(ids, ok):
-        path = np.array(paths[int(i)], np.float64)
-        hue = int(i * 47) % 180  # spread neighbouring IDs apart
-        color = tuple(
-            int(c)
-            for c in cv2.cvtColor(np.uint8([[[hue, 255, 255]]]), cv2.COLOR_HSV2BGR)[
-                0, 0
-            ]
-        )
-        trail = np.round(path * (1 << S)).astype(np.int32)
-        cv2.polylines(
-            out, [trail.reshape(-1, 1, 2)], False, color, 1, cv2.LINE_AA, shift=S
-        )
-        x, y = path[-1]
-        cv2.circle(
-            out, (q(x), q(y)), 3 << S, color, -1 if good else 1, cv2.LINE_AA, shift=S
-        )
-        cv2.putText(
-            out,
-            str(int(i)),
-            (int(round(x)) + 4, int(round(y)) - 4),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.35,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
-    return out
+class DatasetWriter:
+    """Writes samples to ``path`` as ``/<shape>/sample_NNNNNN/{positive,negatives}``."""
+
+    def __init__(self, path, shape_name, attrs):
+        self.file = h5py.File(path, "w")
+        self.shape = self.file.create_group(shape_name)
+        for k, v in attrs.items():
+            self.shape.attrs[k] = v
+        self.n = 0
+
+    @staticmethod
+    def _dataset(grp, name, arr):
+        # compression needs chunked storage, which can't be empty
+        grp.create_dataset(name, data=arr, compression="gzip" if arr.size else None)
+
+    def _events(self, grp, ev, patch):
+        grp.attrs["patch_x"], grp.attrs["patch_y"] = patch
+        grp.attrs["origin_x"] = patch[0] * PATCH_SIZE
+        grp.attrs["origin_y"] = patch[1] * PATCH_SIZE
+        for k in ("x", "y", "t", "p"):
+            self._dataset(grp, k, ev[k])
+
+    def add(self, s):
+        g = self.shape.create_group(f"sample_{self.n:06d}")
+        g.attrs["corner_id"] = s["corner_id"]
+        g.attrs["t_start"], g.attrs["t_end"] = s["t_start"], s["t_end"]
+        pos = g.create_group("positive")
+        self._events(pos, s["positive"], s["patch"])
+        traj = pos.create_group("trajectory")
+        self._dataset(traj, "t", s["traj_t"])
+        self._dataset(traj, "xy", s["traj_xy"])
+        negs = g.create_group("negatives")
+        for k, (q, ev) in enumerate(s["negatives"]):
+            self._events(negs.create_group(f"neg_{k:03d}"), ev, q)
+        self.n += 1
+
+    def close(self):
+        self.shape.attrs["num_samples"] = self.n
+        self.file.close()
+
+
+class _NullRecorder:
+    """Stands in for ``GeneralDVSRecorder``: events are consumed per frame through
+    ``proc.last_masks`` instead of being buffered for a per-episode HDF5 file."""
+
+    def record(self, *args, **kwargs):
+        pass
+
+
+def frame_events(proc):
+    """Events of the frame ``proc`` just processed (env 0) as an int ``(3, N)``
+    array of x, y, polarity (+1 ON / -1 OFF), or None if it emitted nothing yet."""
+    if proc.last_masks is None:
+        return None
+    pos, neg = (m[0] for m in proc.last_masks)
+    ys_p, xs_p = torch.nonzero(pos, as_tuple=True)
+    ys_n, xs_n = torch.nonzero(neg, as_tuple=True)
+    p = torch.cat([torch.ones_like(xs_p), -torch.ones_like(xs_n)])
+    return torch.stack([torch.cat([xs_p, xs_n]), torch.cat([ys_p, ys_n]), p]).cpu().numpy()
 
 
 def shape_size(cfg):
@@ -380,81 +483,9 @@ def configure_rotating_shape(cfg):
     cfg.terminations.object_dropped = None
 
 
-def render_event_video(
-    h5_path,
-    out_path,
-    cams=("cam0",),
-    H=480,
-    W=640,
-    fps=50,
-    sample_hz=None,
-    win=None,
-    tracker=None,
-    t_start=None,
-):
-    """render events(red = ON, blue = OFF) -> mp4.
-
-    ``tracker`` (a ``CornerVerifier`` that processed the RGB frames) = overlay its
-    projected corners on cam0's pane, frame k matching RGB frame k.
-
-    ``sample_hz`` = frame sampling rate in SIM time (default: same as ``fps`` =
-    real-time playback); ``fps`` = playback rate of the mp4. Passing the RGB
-    video's sampling/playback rates yields an event video frame-for-frame in
-    sync with it. ``win`` = accumulation window (default: one sample period).
-
-    ``t_start`` = time of RGB frame 0 (default: one sample period before the first
-    event, since the first frame only initialises the event reference). Video frame
-    k shows the events stamped at frame k, i.e. the change from frame k-1 to k, so
-    it lines up with the pose of RGB frame k. The window ends half a sample period
-    after frame k's time, so float rounding of timestamps can't shift an event into
-    the neighbouring frame.
-    """
-    sample_hz = fps if sample_hz is None else sample_hz
-    win = 1.0 / sample_hz if win is None else win
-    with h5py.File(h5_path, "r") as f:
-        data = {
-            c: (
-                f[f"DVS/{c}"]["x"][:],
-                f[f"DVS/{c}"]["y"][:],
-                f[f"DVS/{c}"]["t"][:].astype(np.float64),
-                f[f"DVS/{c}"]["p"][:],
-            )
-            for c in cams
-            if f"DVS/{c}" in f
-        }
-    tmin = min(d[2].min() for d in data.values())
-    tmax = max(d[2].max() for d in data.values())
-    print("found events in range: {} - {}".format(tmin, tmax))
-    vw = H264Writer(out_path, W * len(data), H, fps)
-    tracks = tracker.replay_tracks() if tracker is not None else iter(())
-    t_start = tmin - 1.0 / sample_hz if t_start is None else t_start
-    n_frames = (
-        len(tracker.history)
-        if tracker is not None
-        else int(round((tmax - t_start) * sample_hz)) + 1
-    )
-    half = 0.5 / sample_hz
-    for k in range(n_frames):
-        tk = t_start + k / sample_hz
-        panes = []
-        for c in data:
-            x, y, t, p = data[c]
-            m = (t > tk + half - win) & (t <= tk + half)
-            img = np.full((H, W, 3), 255, np.uint8)
-            img[y[m][p[m] > 0], x[m][p[m] > 0]] = (255, 0, 0)  # ON  -> red
-            img[y[m][p[m] <= 0], x[m][p[m] <= 0]] = (0, 0, 255)  # OFF -> blue
-            img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-            if c == "cam0":
-                tr = next(tracks, None)
-                if tr is not None:
-                    img = draw_tracks(img, *tr)
-            panes.append(img)
-        vw.write(np.concatenate(panes, axis=1))
-    vw.release()
-
-
 def main():
-    os.makedirs(args.dir, exist_ok=True)
+    out_dir = os.path.dirname(os.path.abspath(args.out))
+    os.makedirs(out_dir, exist_ok=True)
 
     # 1. Build the single-camera env, retuned to the keyframe rate.
     cfg = DVSEnvCfg()
@@ -468,7 +499,7 @@ def main():
     # Account for the prime step and avoid auto-reset at the last keyframe.
     cfg.episode_length_s = (args.keyframes + 2) * DT_KEY
     # Over-render `margin` pixels per side; they get cropped off so the saved
-    # RGB/events are artifact-free at the borders (principal point is shifted so
+    # events are artifact-free at the borders (principal point is shifted so
     # the cropped W0xH0 view matches the calibration exactly).
     margin = parse_margin(args.margin)
     L, R, T, Bm = margin
@@ -501,32 +532,39 @@ def main():
         )
     env = ManagerBasedRLEnv(cfg=cfg)
 
-    # 2. One object bundles the stereo cameras + event processors + recorder.
-    dvs = DVSCamera.from_scene(
-        env.scene,
-        [
-            "cam0",
-        ],
-        out_dir=args.dir,
-        margin=margin,
+    # 2. One object bundles the camera + event processor.
+    dvs = DVSCamera.from_scene(env.scene, ["cam0"], out_dir=out_dir, margin=margin)
+    proc = dvs.procs[0]
+    proc.stash_events = True  # keep each frame's event masks for frame_cb
+    proc.recorder = _NullRecorder()  # the per-episode recorder is not used here
+
+    writer = DatasetWriter(
+        args.out,
+        SHAPE_NAME,
+        dict(
+            patch_size=PATCH_SIZE,
+            inner_size=INNER_SIZE,
+            k_negatives=K_NEGATIVES,
+            image_width=W0,
+            image_height=H0,
+            render_hz=args.render_hz,
+            warp=K,
+            event_rate_hz=OUT_HZ,
+            shape_size=np.asarray(shape_size(cfg), np.float64),
+            seed=args.seed,
+        ),
     )
+    builder = SampleBuilder(W0, H0, writer, np.random.default_rng(args.seed))
 
-    # Stereo RGB video writer: cam0 (20x slow-mo to be watchable).
-    W, H = W0, H0  # cropped (output) size
-    vw_rgb = H264Writer(os.path.join(args.dir, "rgb_stereo.mp4"), W, H, PLAYBACK_HZ)
-
-    # Tracker state persists across frame_cb() calls.
-    tracker = CornerVerifier(args.fast_threshold, args.corner_radius)
     projector = None  # needs the env reset (camera pose, intrinsics); built below
     pose_prev = None  # object/camera pose at the keyframe starting the current gap
+    t_prev = None  # time of that keyframe
 
     def frame_cb(i, frames):
-        panes = [
-            dvs.display_u8(frames[c][0]) for c in ("cam0",)
-        ]  # tone-maps HDR for display
-        bgr = cv2.cvtColor(np.concatenate(panes, axis=1), cv2.COLOR_RGB2BGR)
+        # Fine frame i of the gap: the events were just emitted for time t, and the
+        # corners are projected for the same instant.
         ids, pts = projector.corners(pose_prev, i * DT_FINE)
-        vw_rgb.write(tracker.update(bgr, ids, pts))
+        builder.update(t_prev + i * DT_FINE, ids, pts, frame_events(proc))
 
     actions = torch.zeros((env.num_envs, 0), device=env.device)
     env.reset()
@@ -547,9 +585,9 @@ def main():
     projector = CuboidProjector(env.scene["cam0"], shape, shape_size(cfg), margin)
     pose_prev = projector.capture()
     t_prev = float(env.common_step_counter * env.step_dt)
-    t_first = t_prev  # time of RGB frame 0 (the event reference frame)
 
-    # 3. Main loop: step -> warp the gap -> emit events (all in warp_and_process).
+    # 3. Main loop: step -> warp the gap -> emit events (all in warp_and_process),
+    # feeding the sample builder from frame_cb for every fine frame.
     for _ in range(args.keyframes):
         _, _, terminated, truncated, _ = env.step(actions)
         if getattr(args, "headless", False):
@@ -557,42 +595,18 @@ def main():
         cur = dvs.snapshot()
         if bool(torch.logical_or(terminated, truncated).any()):
             # Never warp across an automatic reset.
-            print(
-                "[quickstart] episode ended — stopping recording",
-                flush=True,
-            )
+            print("[dataset] episode ended — stopping recording", flush=True)
             break
         pose_cur = projector.capture()
         dvs.warp_and_process(prev, cur, K, t_prev, DT_FINE, frame_cb=frame_cb)
         prev, pose_prev = cur, pose_cur
         t_prev = float(env.common_step_counter * env.step_dt)
 
-    # 4. Flush this (env, episode) to HDF5.
-    print("[quickstart] flushing episode to HDF5")
-    dvs.flush(env_id=0, episode_idx=0)
-    vw_rgb.release()
-
-    h5_path = os.path.join(args.dir, "env0_ep0.h5")
-    # Same sampling (one frame per fine frame) and playback rate as the RGB video,
-    # so rgb_stereo.mp4 and events_stereo.mp4 run frame-for-frame in sync.
-    render_event_video(
-        h5_path,
-        os.path.join(args.dir, "events.mp4"),
-        H=H,
-        W=W,
-        fps=PLAYBACK_HZ,
-        sample_hz=OUT_HZ,
-        tracker=tracker,
-        t_start=t_first,
-    )
-    print(tracker.summary(), flush=True)
-    print(
-        f"[quickstart] done -> {args.dir}\n"
-        f"  events : {h5_path}  (groups DVS/cam0)\n"
-        f"  rgb    : rgb_stereo.mp4     (cam0)\n"
-        f"  events : events.mp4         (cam0)",
-        flush=True,
-    )
+    # 4. Close the samples still recording and finish the file.
+    builder.finish()
+    writer.close()
+    print(f"[dataset] {builder.summary()}", flush=True)
+    print(f"[dataset] done -> {args.out}  ({writer.n} samples)", flush=True)
     env.close()
     os._exit(0)
 
